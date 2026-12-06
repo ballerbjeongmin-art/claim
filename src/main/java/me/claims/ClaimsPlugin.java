@@ -4,6 +4,8 @@ import net.md_5.bungee.api.ChatColor;
 import net.md_5.bungee.api.ChatMessageType;
 import net.md_5.bungee.api.chat.TextComponent;
 import org.bukkit.Bukkit;
+import org.bukkit.Color;
+import org.bukkit.Particle;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.OfflinePlayer;
@@ -28,6 +30,8 @@ import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.inventory.meta.SkullMeta;
 import org.bukkit.inventory.view.AnvilView;
 import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.scheduler.BukkitTask;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -73,6 +77,7 @@ public class ClaimsPlugin extends JavaPlugin implements Listener {
     private final Map<UUID, Claim> inside = new HashMap<>();
     private final Map<UUID, Prompt> prompts = new ConcurrentHashMap<>();
     private final Set<UUID> anvils = ConcurrentHashMap.newKeySet();
+    private final Map<UUID, BukkitTask> borderTasks = new HashMap<>();
 
     @Override
     public void onEnable() {
@@ -85,6 +90,7 @@ public class ClaimsPlugin extends JavaPlugin implements Listener {
 
     @Override
     public void onDisable() {
+        borderTasks.values().forEach(BukkitTask::cancel);
         if (store != null) store.save();
     }
 
@@ -141,6 +147,8 @@ public class ClaimsPlugin extends JavaPlugin implements Listener {
             else if (mine.isEmpty()) msg(p, "You don't have any claims yet. Use /claim to make one.");
             else if (mine.size() == 1) open(p, Type.MENU, mine.get(0).id);
             else open(p, Type.LIST, null);
+        } else if (args.length > 0 && args[0].equalsIgnoreCase("show")) {
+            showNearby(p);
         } else {
             open(p, Type.CORNERS, null);
         }
@@ -149,7 +157,7 @@ public class ClaimsPlugin extends JavaPlugin implements Listener {
 
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
-        return args.length == 1 && "menu".startsWith(args[0].toLowerCase(Locale.ROOT)) ? List.of("menu") : List.of();
+        return args.length == 1 ? List.of("menu", "show").stream().filter(x -> x.startsWith(args[0].toLowerCase(Locale.ROOT))).toList() : List.of();
     }
 
     // ---------- GUI ----------
@@ -195,6 +203,7 @@ public class ClaimsPlugin extends JavaPlugin implements Listener {
                         "Size: " + sizeText, "Click to create it"));
                 inv.setItem(22, item(Material.BARRIER, org.bukkit.ChatColor.RED + "Reset corners"));
                 inv.setItem(26, item(Material.CHEST, org.bukkit.ChatColor.GOLD + "My claims", "Open the claim menu"));
+                inv.setItem(18, item(Material.LIME_DYE, org.bukkit.ChatColor.GREEN + "Show nearby claims", "Particle borders for 30 seconds:", "green = yours or trusted, red = others"));
             }
             case LIST -> {
                 int slot = 0;
@@ -218,6 +227,7 @@ public class ClaimsPlugin extends JavaPlugin implements Listener {
                         "ON lets anyone use doors,", "buttons and levers (not chests)"));
                 inv.setItem(14, item(Material.PLAYER_HEAD, org.bukkit.ChatColor.YELLOW + "Trusted players (" + c.trusted.size() + ")", "Click to manage"));
                 inv.setItem(15, item(Material.ENDER_PEARL, org.bukkit.ChatColor.YELLOW + "Teleport to claim", "Goes to the middle"));
+                inv.setItem(16, item(Material.LIME_DYE, org.bukkit.ChatColor.GREEN + "Show borders", "Green particle outline for 30 seconds"));
                 inv.setItem(22, item(Material.TNT_MINECART, org.bukkit.ChatColor.RED + "Delete claim", "Shift + click to delete"));
                 inv.setItem(26, item(Material.ARROW, org.bukkit.ChatColor.RED + "Back"));
             }
@@ -277,6 +287,7 @@ public class ClaimsPlugin extends JavaPlugin implements Listener {
             case 11 -> { sel.one = here; msg(p, "Corner One set to x " + here.x + ", z " + here.z + "."); }
             case 15 -> { sel.two = here; msg(p, "Corner Two set to x " + here.x + ", z " + here.z + "."); }
             case 22 -> selections.remove(p.getUniqueId());
+            case 18 -> { p.closeInventory(); showNearby(p); return; }
             case 26 -> { p.closeInventory(); Bukkit.dispatchCommand(p, "claim menu"); return; }
             case 13 -> {
                 createClaim(p, sel);
@@ -309,6 +320,7 @@ public class ClaimsPlugin extends JavaPlugin implements Listener {
         p.closeInventory();
         msg(p, "Claim created! Use /claim menu to name it and manage it.");
         check(p, p.getLocation());
+        showBorders(p, List.of(c));
     }
 
     private void clickMenu(Gui g, Player p, Claim c, InventoryClickEvent e, int s) {
@@ -318,6 +330,7 @@ public class ClaimsPlugin extends JavaPlugin implements Listener {
             case 12 -> c.explosions = !c.explosions;
             case 13 -> c.publicUse = !c.publicUse;
             case 14 -> { open(p, Type.TRUST, c.id); return; }
+            case 16 -> { p.closeInventory(); showBorders(p, List.of(c)); return; }
             case 15 -> {
                 World w = Bukkit.getWorld(c.world);
                 if (w == null) return;
@@ -453,6 +466,70 @@ public class ClaimsPlugin extends JavaPlugin implements Listener {
         }
     }
 
+    // ---------- particle borders ----------
+
+    private void showNearby(Player p) {
+        Location l = p.getLocation();
+        String world = l.getWorld().getName();
+        List<Claim> near = new ArrayList<>();
+        for (Claim c : store.claims.values()) {
+            if (!c.world.equals(world)) continue;
+            int dx = Math.max(Math.max(c.minX - l.getBlockX(), 0), l.getBlockX() - c.maxX);
+            int dz = Math.max(Math.max(c.minZ - l.getBlockZ(), 0), l.getBlockZ() - c.maxZ);
+            if (dx <= 64 && dz <= 64) near.add(c);
+        }
+        if (near.isEmpty()) msg(p, "No claims within 64 blocks.");
+        else showBorders(p, near);
+    }
+
+    private void showBorders(Player p, List<Claim> list) {
+        BukkitTask old = borderTasks.remove(p.getUniqueId());
+        if (old != null) old.cancel();
+        int seconds = getConfig().getInt("border-seconds", 30);
+        List<Claim> shown = new ArrayList<>(list);
+        msg(p, "Showing borders for " + seconds + " seconds. Green = yours or trusted, red = others.");
+        BukkitTask task = new BukkitRunnable() {
+            int ticks;
+
+            @Override
+            public void run() {
+                if (!p.isOnline() || ticks >= seconds * 20) {
+                    cancel();
+                    borderTasks.remove(p.getUniqueId());
+                    return;
+                }
+                drawBorders(p, shown);
+                ticks += 5;
+            }
+        }.runTaskTimer(this, 0L, 5L);
+        borderTasks.put(p.getUniqueId(), task);
+    }
+
+    private void drawBorders(Player p, List<Claim> list) {
+        Location pl = p.getLocation();
+        for (Claim c : list) {
+            if (!c.world.equals(pl.getWorld().getName())) continue;
+            Particle.DustOptions dust = new Particle.DustOptions(c.allows(p.getUniqueId()) ? Color.LIME : Color.RED, 1.5f);
+            int x0 = c.minX, x1 = c.maxX + 1, z0 = c.minZ, z1 = c.maxZ + 1;
+            for (int x = x0; x <= x1; x += 2) { edge(p, dust, x, z0); edge(p, dust, x, z1); }
+            for (int z = z0; z <= z1; z += 2) { edge(p, dust, x0, z); edge(p, dust, x1, z); }
+            edge(p, dust, x1, z0); edge(p, dust, x1, z1); edge(p, dust, x0, z1);
+            // tall columns on the four corners
+            for (int[] corner : new int[][]{{x0, z0}, {x0, z1}, {x1, z0}, {x1, z1}}) {
+                double dx = corner[0] - pl.getX(), dz = corner[1] - pl.getZ();
+                if (dx * dx + dz * dz > 48 * 48) continue;
+                for (int dy = -3; dy <= 8; dy++) p.spawnParticle(Particle.DUST, corner[0], pl.getY() + dy, corner[1], 1, 0, 0, 0, 0, dust);
+            }
+        }
+    }
+
+    private void edge(Player p, Particle.DustOptions dust, int x, int z) {
+        Location pl = p.getLocation();
+        double dx = x - pl.getX(), dz = z - pl.getZ();
+        if (dx * dx + dz * dz > 48 * 48) return;
+        for (int k = 0; k < 3; k++) p.spawnParticle(Particle.DUST, x, pl.getY() + 0.3 + k * 1.2, z, 1, 0, 0, 0, 0, dust);
+    }
+
     // ---------- entering a claim ----------
 
     private void check(Player p, Location to) {
@@ -486,5 +563,7 @@ public class ClaimsPlugin extends JavaPlugin implements Listener {
         prompts.remove(id);
         anvils.remove(id);
         selections.remove(id);
+        BukkitTask t = borderTasks.remove(id);
+        if (t != null) t.cancel();
     }
 }
