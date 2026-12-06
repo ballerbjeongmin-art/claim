@@ -1,0 +1,13 @@
+name: Claims
+version: 2.0.0
+main: me.claims.ClaimsPlugin
+api-version: '1.21'
+commands:
+  claim:
+    description: Create and manage land claims
+    usage: /claim
+    aliases: [claims]
+permissions:
+  claims.admin:
+    description: Bypass claim protection and limits
+    default: op

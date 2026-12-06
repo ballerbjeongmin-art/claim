@@ -1,0 +1,10 @@
+# Most claims each player can have
+max-claims: 3
+# Biggest claim in blocks (width x length)
+max-area: 10000
+# Smallest width or length of a claim
+min-size: 5
+# Whether PvP is on in a brand new claim
+default-pvp: false
+# Worlds where claiming is not allowed
+disabled-worlds: []
